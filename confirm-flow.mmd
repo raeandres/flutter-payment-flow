@@ -1,0 +1,161 @@
+sequenceDiagram
+    participant User as 👤 User
+    participant MobileApp as 📱 Mobile App
+    participant LoadBalancer as ⚖️ Load Balancer
+    participant APIGateway as 🛡️ API Gateway
+    participant ConfirmService as ✅ Confirm Service
+    participant RedisCache as ⚡ Redis Cache
+    participant RiskService as 🚨 Risk Assessment
+    participant PostgresDB as 🗃️ PostgreSQL DB
+    participant OFACService as ⚠️ OFAC Service
+    participant KYCService as 🔍 KYC/AML Service
+    participant OTPService as 🔢 OTP Service
+    participant TwilioSMS as 📱 Twilio SMS
+    participant SendGridEmail as 📧 SendGrid Email
+    participant AccountService as 👤 Account Service
+    participant NotificationService as 📢 Notification Service
+    participant KafkaQueue as 🔄 Kafka Queue
+    participant AuditService as 📋 Audit Service
+    participant PartnerBankAPI as 🏦 Partner Bank API
+    participant OpenTelemetry as 📡 OpenTelemetry
+    participant JaegerTracing as 🔍 Jaeger Tracing
+
+    Note over User, JaegerTracing: Payment Confirm Flow - High Risk Scenario
+
+    %% User initiates confirm
+    User->>MobileApp: Tap "Confirm" Button
+    MobileApp->>MobileApp: Generate Idempotency Key
+    MobileApp->>MobileApp: Encrypt Payment Data (E2E)
+    
+    %% Request routing and authentication
+    MobileApp->>LoadBalancer: POST /payment/confirm<br/>{encrypted_payload, idempotency_key}
+    LoadBalancer->>APIGateway: Route request
+    APIGateway->>APIGateway: Validate JWT Token
+    APIGateway->>APIGateway: Decrypt E2E payload
+    APIGateway->>APIGateway: Rate limit check
+    
+    %% Start distributed tracing\
+    APIGateway->>OpenTelemetry: Start trace span
+    OpenTelemetry->>JaegerTracing: Send trace data
+    
+    APIGateway->>ConfirmService: Forward request<br/>{transaction_id, amount, accounts}
+    
+    %% Idempotency check
+    ConfirmService->>RedisCache: GET idempotency:{key}
+    RedisCache-->>ConfirmService: Cache miss (first request)
+    
+    %% Transaction validation
+    ConfirmService->>PostgresDB: SELECT transaction WHERE id = ?
+    PostgresDB-->>ConfirmService: Transaction details
+    
+    %% Risk assessment flow
+    ConfirmService->>RiskService: Evaluate risk<br/>{customer_id, amount, location}
+    
+    %% Risk service checks multiple sources
+    RiskService->>PostgresDB: Get customer history
+    PostgresDB-->>RiskService: Transaction patterns
+    
+    RiskService->>OFACService: Check sanctions list
+    OFACService-->>RiskService: No match found
+    
+    RiskService->>KYCService: Validate customer status
+    KYCService-->>RiskService: Customer verified
+    
+    %% Risk calculation
+    RiskService->>RiskService: Calculate risk score<br/>Amount: High (>$5000)<br/>Location: Normal<br/>Pattern: Suspicious
+    RiskService-->>ConfirmService: HIGH_RISK (score: 85/100)
+    
+    %% High risk path - OTP generation
+    ConfirmService->>OTPService: Generate OTP<br/>{customer_id, transaction_id}
+    OTPService->>OTPService: Generate 6-digit code
+    OTPService->>RedisCache: SETEX otp:{customer_id} 300 {code}
+    
+    %% Send OTP via multiple channels
+    par Send SMS
+        OTPService->>TwilioSMS: Send SMS<br/>{phone, otp_code}
+        TwilioSMS-->>OTPService: Message sent (SID: xxx)
+    and Send Email
+        OTPService->>SendGridEmail: Send Email<br/>{email, otp_code}
+        SendGridEmail-->>OTPService: Email queued (ID: yyy)
+    end
+    
+    OTPService-->>ConfirmService: OTP sent successfully
+    
+    %% Cache the interim result
+    ConfirmService->>RedisCache: SETEX confirm:{idempotency_key} 86400<br/>{status: "OTP_REQUIRED", transaction_id}
+    
+    %% Audit logging
+    ConfirmService->>AuditService: Log event<br/>{action: "CONFIRM_OTP_REQUIRED", risk_score: 85}
+    AuditService->>PostgresDB: INSERT audit_log
+    
+    %% Return response requiring OTP
+    ConfirmService-->>APIGateway: {status: "OTP_REQUIRED", message: "Please verify OTP"}
+    APIGateway->>APIGateway: Encrypt response (E2E)
+    APIGateway-->>LoadBalancer: Encrypted response
+    LoadBalancer-->>MobileApp: Response
+    MobileApp-->>User: Show OTP verification screen
+    
+    Note over User, JaegerTracing: User enters OTP and confirms again
+    
+    %% Second confirm request with OTP
+    User->>MobileApp: Enter OTP & Tap "Verify"
+    MobileApp->>MobileApp: Encrypt payload with OTP
+    MobileApp->>LoadBalancer: POST /payment/confirm<br/>{same_idempotency_key, otp: "123456"}
+    LoadBalancer->>APIGateway: Route request
+    APIGateway->>APIGateway: Validate & Decrypt
+    APIGateway->>ConfirmService: Forward with OTP
+    
+    %% Check idempotency cache
+    ConfirmService->>RedisCache: GET idempotency:{key}
+    RedisCache-->>ConfirmService: {status: "OTP_REQUIRED", transaction_id}
+    
+    %% Validate OTP
+    ConfirmService->>OTPService: Validate OTP<br/>{customer_id, otp: "123456"}
+    OTPService->>RedisCache: GET otp:{customer_id}
+    RedisCache-->>OTPService: "123456" (TTL: 240s)
+    OTPService->>OTPService: Compare OTPs
+    OTPService->>RedisCache: DEL otp:{customer_id}
+    OTPService-->>ConfirmService: OTP valid
+    
+    %% Process payment after OTP validation
+    ConfirmService->>AccountService: Validate account balance
+    AccountService->>PostgresDB: SELECT balance WHERE account = ?
+    PostgresDB-->>AccountService: Balance: $15,000
+    AccountService-->>ConfirmService: Sufficient funds
+    
+    %% Update transaction status
+    ConfirmService->>PostgresDB: UPDATE transactions SET status = 'CONFIRMED'
+    PostgresDB-->>ConfirmService: Updated successfully
+    
+    %% Trigger external payment processing
+    ConfirmService->>KafkaQueue: Publish payment event<br/>{transaction_id, bank_routing, amount}
+    KafkaQueue->>PartnerBankAPI: Process inter-bank transfer
+    PartnerBankAPI-->>KafkaQueue: Transfer initiated (Reference: ABC123)
+    
+    %% Send success notification
+    ConfirmService->>NotificationService: Send success notification
+    par SMS Notification
+        NotificationService->>TwilioSMS: Send success SMS
+    and Email Notification
+        NotificationService->>SendGridEmail: Send confirmation email
+    end
+    
+    %% Update idempotency cache with final result
+    ConfirmService->>RedisCache: SETEX confirm:{idempotency_key} 86400<br/>{status: "SUCCESS", transaction_id, reference: "ABC123"}
+    
+    %% Final audit log
+    ConfirmService->>AuditService: Log success<br/>{action: "PAYMENT_CONFIRMED", reference: "ABC123"}
+    AuditService->>PostgresDB: INSERT audit_log
+    
+    %% End tracing
+    ConfirmService->>OpenTelemetry: End trace span
+    OpenTelemetry->>JaegerTracing: Complete trace
+    
+    %% Return final success response
+    ConfirmService-->>APIGateway: {status: "SUCCESS", reference: "ABC123", message: "Payment confirmed"}
+    APIGateway->>APIGateway: Encrypt response
+    APIGateway-->>LoadBalancer: Encrypted response
+    LoadBalancer-->>MobileApp: Success response
+    MobileApp-->>User: Show acknowledgment screen<br/>with transaction details
+
+    Note over User, JaegerTracing: Payment Successfully Processed - Transaction Reference: ABC123
